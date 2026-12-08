@@ -1,6 +1,7 @@
 package com.mceternal.eternalcurrencies.command;
 
 import com.mceternal.eternalcurrencies.api.EternalCurrenciesAPI;
+import com.mceternal.eternalcurrencies.api.capability.DirectCurrencyHolder;
 import com.mceternal.eternalcurrencies.api.capability.ICurrencies;
 import com.mceternal.eternalcurrencies.api.capability.ReferenceCurrencyHolder;
 import com.mceternal.eternalcurrencies.data.CurrencyData;
@@ -33,7 +34,7 @@ public class EternalCurrenciesCommands {
             SharedSuggestionProvider.suggest(EternalCurrenciesAPI.getRegisteredCurrencies(context.getSource().getLevel().registryAccess()).keySet()
                     .stream().map(ResourceLocation::toString), suggestions);
 
-    private static final SuggestionProvider<CommandSourceStack> SUGGEST_REFERRABLE_HOLDERS = (context, suggestions) ->
+    private static final SuggestionProvider<CommandSourceStack> SUGGEST_ACCOUNTS = (context, suggestions) ->
             SharedSuggestionProvider.suggest(CurrencySavedData.getFromServer(context.getSource().getServer()).getAllAddresses()
                     .stream().map(UUID::toString), suggestions);
 
@@ -92,6 +93,15 @@ public class EternalCurrenciesCommands {
                                                 context
                                         ))
                                 )
+                                .then(Commands.argument("account", UuidArgument.uuid())
+                                        .suggests(SUGGEST_ACCOUNTS)
+                                        .requires(command -> command.hasPermission(2))
+                                        .executes(context -> getBalance(
+                                                ResourceLocationArgument.getId(context, "currency"),
+                                                UuidArgument.getUuid(context, "account"),
+                                                context
+                                        ))
+                                )
                         ))
                 //Pay
                 .then(Commands.literal("pay")
@@ -114,36 +124,36 @@ public class EternalCurrenciesCommands {
                             return Command.SINGLE_SUCCESS;
                         }))
                 //Create a new DirectCurrencyHolder on CurrencySavedData for ReferenceCurrencyHolders
-                .then(Commands.literal("createreferrableholder")
+                .then(Commands.literal("createaccount")
                         .requires(command -> command.hasPermission(2))
-                        .executes(context -> createReferrableHolder(
+                        .executes(context -> createCurrencyAccount(
                                 UUID.randomUUID(),
                                 context
                         ))
                         .then(Commands.argument("address", UuidArgument.uuid())
                                 .suggests((context, suggestions) ->
                                         SharedSuggestionProvider.suggest(new String[]{UUID.randomUUID().toString()}, suggestions))
-                                .executes(context -> createReferrableHolder(
+                                .executes(context -> createCurrencyAccount(
                                         UuidArgument.getUuid(context, "address"),
                                         context
                                 ))))
                 //Debug - List CurrencySavedData map UUIDs
-                .then(Commands.literal("listreferrableholders")
+                .then(Commands.literal("listaccounts")
                         .requires(command -> command.hasPermission(2))
-                        .executes(EternalCurrenciesCommands::listReferrableHolders)
+                        .executes(EternalCurrenciesCommands::listCurrencyAccounts)
                 )
                 //Set linked Account for target player (or source/executor, if player)
-                .then(Commands.literal("setholderaddress")
+                .then(Commands.literal("setaccount")
                         .requires(command -> command.hasPermission(2))
                         .then(Commands.argument("address", UuidArgument.uuid())
-                                .suggests(SUGGEST_REFERRABLE_HOLDERS)
+                                .suggests(SUGGEST_ACCOUNTS)
                                 .then(Commands.argument("player", EntityArgument.player())
-                                        .executes(context -> setHolderAddress(
+                                        .executes(context -> setCurrencyAccount(
                                                 EntityArgument.getPlayer(context, "player"),
                                                 context
                                         )))
                                 .requires(CommandSourceStack::isPlayer)
-                                .executes(context -> setHolderAddress(
+                                .executes(context -> setCurrencyAccount(
                                         context.getSource().getPlayer(),
                                         context
                                 ))
@@ -161,6 +171,23 @@ public class EternalCurrenciesCommands {
                                 context.getSource().getPlayer(),
                                 context
                         ))
+                )
+                //Transfer between Accounts
+                .then(Commands.literal("transfer")
+                        .then(withCurrencyAndAmount(
+                                Commands.argument("from_account", UuidArgument.uuid())
+                                        .suggests(SUGGEST_ACCOUNTS)
+                                    .then(Commands.argument("to_account", UuidArgument.uuid())
+                                            .suggests(SUGGEST_ACCOUNTS)
+                                            .executes(context -> transfer(
+                                                    ResourceLocationArgument.getId(context, "currency"),
+                                                    LongArgumentType.getLong(context, "amount"),
+                                                    UuidArgument.getUuid(context, "from_account"),
+                                                    UuidArgument.getUuid(context, "to_account"),
+                                                    context
+                                            ))
+                                    ))
+                        )
                 )
         );
 
@@ -235,6 +262,22 @@ public class EternalCurrenciesCommands {
         return Command.SINGLE_SUCCESS;
     }
 
+    private static int getBalance(ResourceLocation currency, UUID targetAddress, CommandContext<CommandSourceStack> context) {
+        CommandSourceStack source = context.getSource();
+        CurrencySavedData saveData = CurrencySavedData.getFromServer(source.getServer());
+        DirectCurrencyHolder holder = saveData.get(targetAddress);
+
+        if(holder == null) {
+            source.sendFailure(Component.translatable("commands.eternalcurrencies.checkbalance.no_account", targetAddress));
+            return 0;
+        }
+
+        long amount = holder.getCurrency(currency);
+        source.sendSuccess(() -> Component.translatable("commands.eternalcurrencies.checkbalance.result",
+                EternalCurrenciesAPI.getCurrencyTranslationComponent(currency), amount, targetAddress), true);
+        return Command.SINGLE_SUCCESS;
+    }
+
     private static int pay(ResourceLocation currency, long amount, ServerPlayer playerTo, ServerPlayer senderPlayer) {
         CurrencyData currencyDef = EternalCurrenciesAPI.getCurrencyData(currency, senderPlayer.level().registryAccess());
         if(currencyDef == null
@@ -258,28 +301,28 @@ public class EternalCurrenciesCommands {
         return 0;
     }
 
-    private static int createReferrableHolder(UUID holderAddress, CommandContext<CommandSourceStack> context) {
+    private static int createCurrencyAccount(UUID holderAddress, CommandContext<CommandSourceStack> context) {
         CommandSourceStack source = context.getSource();
         MinecraftServer server = source.getServer();
         CurrencySavedData currencySavedData = CurrencySavedData.getFromServer(server);
         if(!currencySavedData.doesAddressExist(holderAddress)) {
-            source.sendSuccess(() -> Component.translatable("commands.eternalcurrencies.createreferrableholder.success", holderAddress.toString()), true);
+            source.sendSuccess(() -> Component.translatable("commands.eternalcurrencies.createaccount.success", holderAddress.toString()), true);
             currencySavedData.getOrCreate(holderAddress);
             return Command.SINGLE_SUCCESS;
         } else {
-            source.sendSuccess(() -> Component.translatable("commands.eternalcurrencies.createreferrableholder.address_already_exists", holderAddress.toString()), true);
+            source.sendSuccess(() -> Component.translatable("commands.eternalcurrencies.createaccount.address_already_exists", holderAddress.toString()), true);
             return 0;
         }
     }
 
-    private static int listReferrableHolders(CommandContext<CommandSourceStack> context) {
+    private static int listCurrencyAccounts(CommandContext<CommandSourceStack> context) {
         CommandSourceStack source = context.getSource();
         CurrencySavedData.getFromServer(source.getServer()).getAllAddresses().forEach(address ->
                 source.sendSystemMessage(Component.literal(address.toString())));
         return Command.SINGLE_SUCCESS;
     }
 
-    private static int setHolderAddress(ServerPlayer player, CommandContext<CommandSourceStack> context) {
+    private static int setCurrencyAccount(ServerPlayer player, CommandContext<CommandSourceStack> context) {
         CommandSourceStack source = context.getSource();
         UUID address = UuidArgument.getUuid(context, "address");
         CurrencySavedData currencySavedData = CurrencySavedData.getFromServer(source.getServer());
@@ -288,18 +331,18 @@ public class EternalCurrenciesCommands {
             if (currencies.isPresent() && currencies.resolve().get() instanceof ReferenceCurrencyHolder referenceHolder) {
                 if(!referenceHolder.getReference().equals(address)) {
                     referenceHolder.updateReference(address);
-                    source.sendSystemMessage(Component.translatable("commands.eternalcurrencies.setholderaddress.success",
+                    source.sendSystemMessage(Component.translatable("commands.eternalcurrencies.setaccount.success",
                             address.toString(), player.getGameProfile().getName()));
                     return Command.SINGLE_SUCCESS;
                 }
-                source.sendSystemMessage(Component.translatable("commands.eternalcurrencies.setholderaddress.already_set_to_this",
+                source.sendSystemMessage(Component.translatable("commands.eternalcurrencies.setaccount.already_set_to_this",
                         address, player.getGameProfile().getName()));
                 return 0;
             }
-            source.sendFailure(Component.translatable("commands.eternalcurrencies.setholderaddress.target_does_not_have_reference_capability"));
+            source.sendFailure(Component.translatable("commands.eternalcurrencies.setaccount.target_does_not_have_reference_capability"));
             return 0;
         }
-        source.sendFailure(Component.translatable("commands.eternalcurrencies.setholderaddress.address_does_not_exist", address));
+        source.sendFailure(Component.translatable("commands.eternalcurrencies.setaccount.address_does_not_exist", address));
         return 0;
     }
 
@@ -320,6 +363,36 @@ public class EternalCurrenciesCommands {
         }
 
         source.sendFailure(Component.translatable("commands.eternalcurrencies.resetreference.failure", player.getGameProfile().getName()));
+        return 0;
+    }
+
+    private static int transfer(ResourceLocation currency, long amount, UUID fromAccount, UUID toAccount, CommandContext<CommandSourceStack> context) {
+        CommandSourceStack source = context.getSource();
+        MinecraftServer server = source.getServer();
+        CurrencySavedData saveData = CurrencySavedData.getFromServer(server);
+        DirectCurrencyHolder from = saveData.get(fromAccount);
+        DirectCurrencyHolder to = saveData.get(toAccount);
+
+        if(from == null) {
+            source.sendFailure(Component.translatable("commands.eternalcurrencies.transfer.invalid_account", fromAccount));
+            return 0;
+        }
+        if(to == null) {
+            source.sendFailure(Component.translatable("commands.eternalcurrencies.transfer.invalid_account", toAccount));
+            return 0;
+        }
+
+        if(from.tryTake(currency, amount)) {
+            to.add(currency, amount);
+            saveData.setDirty();
+            source.sendSuccess(() -> Component.translatable("commands.eternalcurrencies.transfer.success",
+                    EternalCurrenciesAPI.getCurrencyTranslationComponent(currency, amount),
+                    fromAccount, toAccount), true);
+            return Command.SINGLE_SUCCESS;
+        }
+
+        source.sendFailure(Component.translatable("commands.eternalcurrencies.transfer.insufficient_currency_in_from",
+                EternalCurrenciesAPI.getCurrencyTranslationComponent(currency, amount)));
         return 0;
     }
 }
